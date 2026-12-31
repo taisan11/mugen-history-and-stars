@@ -7,24 +7,24 @@
     "dev": "vite dev",
     "build": "tsc -p tsconfig.json && vite build",
     "preview": "vite preview",
-    "deploy": "vite build && wrangler deploy",
+    "deploy": "vite build && cf deploy --prebuilt",
     "admin:password": "bun create-admin-password.ts",
     "db:gen": "drizzle-kit generate --config drizzle.config.ts",
-    "db:mg": "wrangler d1 migrations apply DB"
+    "db:mg": "cf d1 migrations apply a54bb4ca-2638-4731-af06-8ee3d0878c2a --dir drizzle --local"
   },
   "dependencies": {
-    "@ark-ui/solid": "^5.39.2",
-    "drizzle-orm": "^0.45.2",
-    "hono": "^4.13.8",
-    "solid-js": "^1.9.15"
+    "@solidjs/web": "^2.0.6",
+    "drizzle-orm": "^0.45.4",
+    "hono": "^5.0.7",
+    "solid-js": "^2.0.6"
   },
   "devDependencies": {
-    "@types/node": "^26.6.2",
-    "@cloudflare/vite-plugin": "^1.56.0",
-    "@cloudflare/workers-types": "^5.20260919.1",
-    "drizzle-kit": "^0.31.10",
-    "vite-plugin-solid": "^2.11.14",
-    "vite": "^8.3.0",
-    "wrangler": "^4.135.0"
+    "@cloudflare/vite-plugin": "^2.2.3",
+    "@cloudflare/workers-types": "^5.20261229.1",
+    "@solidjs/vite-plugin": "^3.0.1",
+    "@types/node": "^26.6.12",
+    "cf": "^1.4.0",
+    "drizzle-kit": "^0.31.11",
+    "vite": "^8.4.6"
   }
 }

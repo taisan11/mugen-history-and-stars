@@ -1,6 +1,7 @@
 import { cors } from "hono/cors";
 import { Hono } from "hono";
-import { and, asc, desc, eq, gt, isNull, lt, sql } from "drizzle-orm";
+import { createMiddleware } from "hono/factory";
+import { and, asc, desc, eq, gt, inArray, isNull, like, lt, or, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/d1";
 import {
   ACCESS_TOKEN_TTL,
@@ -28,6 +29,7 @@ import {
   bookmarks,
   deletionEventDevices,
   deletionEvents,
+  devices,
   historyEntries,
   plans,
   syncOperations,
@@ -38,6 +40,8 @@ export interface Env {
   DB: D1Database;
   CORS_ORIGINS?: string;
   SYNC_RATE_LIMITER: RateLimit;
+  AUTH_RATE_LIMITER: RateLimit;
+  ADMIN_RATE_LIMITER: RateLimit;
   ADMIN_PASSWORD_SALT?: string;
   ADMIN_PASSWORD_SHA256?: string;
 }
@@ -46,7 +50,9 @@ type AppEnv = {
   Bindings: Env;
   Variables: {
     userId: string;
-    adminAuthenticated?: boolean;
+    user: typeof users.$inferSelect;
+    plan: typeof plans.$inferSelect;
+    adminAuthenticated: boolean;
   };
 };
 
@@ -147,7 +153,7 @@ function isSecureRequest(url: string): boolean {
   return new URL(url).protocol === "https:";
 }
 
-function responseUser(user: typeof users.$inferSelect, plan: typeof plans.$inferSelect) {
+function responseUser(user: typeof users.$inferSelect, plan: typeof plans.$inferSelect, deviceCount: number) {
   return {
     id: user.id,
     email: user.email,
@@ -159,10 +165,34 @@ function responseUser(user: typeof users.$inferSelect, plan: typeof plans.$infer
       maxHistoryEntries: plan.maxHistoryEntries,
       maxDevices: plan.maxDevices,
     },
-    deviceCount: user.deviceIds.length,
+    deviceCount,
     registeredAt: user.registeredAt,
     lastLoginAt: user.lastLoginAt,
   };
+}
+
+async function countDevices(db: DatabaseExecutor, userId: string): Promise<number> {
+  const result = await db
+    .select({ count: sql<number>`count(*)` })
+    .from(devices)
+    .where(eq(devices.userId, userId))
+    .get();
+  return Number(result?.count ?? 0);
+}
+
+async function deviceIdsForUser(db: DatabaseExecutor, userId: string): Promise<string[]> {
+  const rows = await db
+    .select({ deviceId: devices.deviceId })
+    .from(devices)
+    .where(eq(devices.userId, userId))
+    .all();
+  return rows.map((row) => row.deviceId);
+}
+
+async function cleanupExpiredAuthData(db: DatabaseExecutor, now: number): Promise<void> {
+  await db.delete(authTokens).where(lt(authTokens.expiresAt, now)).run();
+  await db.delete(authCodes).where(lt(authCodes.expiresAt, now)).run();
+  await db.delete(adminSessions).where(lt(adminSessions.expiresAt, now)).run();
 }
 
 async function issueTokens(
@@ -330,22 +360,36 @@ async function ensureUser(
   db: DatabaseExecutor,
   userId: string,
   deviceId: string,
-): Promise<{ user: typeof users.$inferSelect; plan: typeof plans.$inferSelect }> {
+  now: number,
+): Promise<{
+  user: typeof users.$inferSelect;
+  plan: typeof plans.$inferSelect;
+  deviceIds: string[];
+}> {
   const existing = await db.select().from(users).where(eq(users.id, userId)).limit(1).get();
   if (!existing || existing.status !== "active") throw new ApiError(401, "unauthorized", "Account is not active");
 
   const plan = await getPlan(db, existing.planId || DEFAULT_PLAN_ID);
-
-  const deviceIds = Array.isArray(existing.deviceIds) ? existing.deviceIds : [];
-  if (!deviceIds.includes(deviceId)) {
-    if (isLimited(plan.maxDevices) && deviceIds.length >= plan.maxDevices) {
+  const registered = await db
+    .select()
+    .from(devices)
+    .where(and(eq(devices.userId, userId), eq(devices.deviceId, deviceId)))
+    .limit(1)
+    .get();
+  if (!registered) {
+    const count = await countDevices(db, userId);
+    if (isLimited(plan.maxDevices) && count >= plan.maxDevices) {
       throw new ApiError(409, "device_limit_reached", "同時利用できるデバイス数の上限に達しています");
     }
-    deviceIds.push(deviceId);
-    await db.update(users).set({ deviceIds }).where(eq(users.id, userId)).run();
-    return { user: { ...existing, deviceIds }, plan };
+    await db.insert(devices).values({ userId, deviceId, createdAt: now, lastSeenAt: now }).run();
+  } else {
+    await db
+      .update(devices)
+      .set({ lastSeenAt: now })
+      .where(and(eq(devices.userId, userId), eq(devices.deviceId, deviceId)))
+      .run();
   }
-  return { user: existing, plan };
+  return { user: existing, plan, deviceIds: await deviceIdsForUser(db, userId) };
 }
 
 async function nextRevision(db: DatabaseExecutor, userId: string): Promise<number> {
@@ -629,6 +673,66 @@ async function cleanupOperationLog(
   return result.meta.changes ?? 0;
 }
 
+async function removeDevice(
+  db: DatabaseExecutor,
+  userId: string,
+  deviceId: string,
+): Promise<void> {
+  const eventIds = await db
+    .select({ id: deletionEvents.id })
+    .from(deletionEvents)
+    .where(eq(deletionEvents.userId, userId))
+    .all();
+  if (eventIds.length > 0) {
+    await db
+      .delete(deletionEventDevices)
+      .where(
+        and(
+          eq(deletionEventDevices.deviceId, deviceId),
+          inArray(
+            deletionEventDevices.deletionId,
+            eventIds.map((event) => event.id),
+          ),
+        ),
+      )
+      .run();
+  }
+  await db
+    .delete(devices)
+    .where(and(eq(devices.userId, userId), eq(devices.deviceId, deviceId)))
+    .run();
+  for (const event of eventIds) {
+    const pending = await db
+      .select({ deviceId: deletionEventDevices.deviceId })
+      .from(deletionEventDevices)
+      .where(eq(deletionEventDevices.deletionId, event.id))
+      .limit(1)
+      .get();
+    if (!pending) await db.delete(deletionEvents).where(eq(deletionEvents.id, event.id)).run();
+  }
+}
+
+async function removeAllDevices(db: DatabaseExecutor, userId: string): Promise<void> {
+  const eventIds = await db
+    .select({ id: deletionEvents.id })
+    .from(deletionEvents)
+    .where(eq(deletionEvents.userId, userId))
+    .all();
+  if (eventIds.length > 0) {
+    await db
+      .delete(deletionEventDevices)
+      .where(
+        inArray(
+          deletionEventDevices.deletionId,
+          eventIds.map((event) => event.id),
+        ),
+      )
+      .run();
+  }
+  await db.delete(deletionEvents).where(eq(deletionEvents.userId, userId)).run();
+  await db.delete(devices).where(eq(devices.userId, userId)).run();
+}
+
 async function acknowledgeDeletions(
   db: DatabaseExecutor,
   userId: string,
@@ -697,7 +801,7 @@ app.use("*", async (c, next) => {
   return cors({
     origin: (origin) => (allowedOrigin(origin, origins) ? origin : undefined),
     allowHeaders: ["Authorization", "Content-Type"],
-    allowMethods: ["GET", "POST", "PATCH", "OPTIONS"],
+    allowMethods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     credentials: true,
     maxAge: 86_400,
   })(c, next);
@@ -705,17 +809,65 @@ app.use("*", async (c, next) => {
 
 app.get("/health", (c) => c.json({ ok: true }));
 
-async function authenticatedUser(c: any, next: () => Promise<Response | void>): Promise<Response | void> {
+function requestIp(c: { req: { header(name: string): string | undefined } }): string {
+  return (
+    c.req.header("CF-Connecting-IP") ??
+    c.req.header("X-Forwarded-For")?.split(",")[0]?.trim() ??
+    "unknown"
+  );
+}
+
+async function limitRequest(
+  binding: RateLimit,
+  key: string,
+): Promise<boolean> {
+  const limited = await binding.limit({ key: key.slice(0, 256) });
+  return limited.success;
+}
+
+function rateLimited(c: { json(body: unknown, status: 429, headers: Record<string, string>): Response }): Response {
+  return c.json({ error: "rate_limited" }, 429, { "Retry-After": "60" });
+}
+
+const authRateLimit = createMiddleware<AppEnv>(async (c, next) => {
+  if (c.req.method === "OPTIONS") return next();
+  const allowed = await limitRequest(
+    c.env.AUTH_RATE_LIMITER,
+    `auth:${c.req.path}:${requestIp(c)}`,
+  );
+  if (!allowed) {
+    logEvent("rate_limited", { route: c.req.path });
+    return rateLimited(c);
+  }
+  await next();
+});
+
+const adminRateLimit = createMiddleware<AppEnv>(async (c, next) => {
+  if (c.req.method === "OPTIONS") return next();
+  const allowed = await limitRequest(
+    c.env.ADMIN_RATE_LIMITER,
+    `admin:${c.req.path}:${requestIp(c)}`,
+  );
+  if (!allowed) {
+    logEvent("rate_limited", { route: c.req.path });
+    return rateLimited(c);
+  }
+  await next();
+});
+
+const authenticatedUser = createMiddleware<AppEnv>(async (c, next) => {
   if (c.req.method === "OPTIONS") return next();
   const token = bearerOrCookie(c);
   if (!token || token.length > 512) return c.json({ error: "unauthorized" }, 401);
   const account = await userForAccessToken(drizzle(c.env.DB), token);
   if (!account) return c.json({ error: "unauthorized" }, 401);
   c.set("userId", account.user.id);
-  return next();
-}
+  c.set("user", account.user);
+  c.set("plan", account.plan);
+  await next();
+});
 
-async function authenticatedAdmin(c: any, next: () => Promise<Response | void>): Promise<Response | void> {
+const authenticatedAdmin = createMiddleware<AppEnv>(async (c, next) => {
   if (c.req.method === "OPTIONS") return next();
   const raw = parseCookies(c.req.header("Cookie"))[ADMIN_COOKIE];
   if (!raw) return c.json({ error: "admin_unauthorized" }, 401);
@@ -729,8 +881,30 @@ async function authenticatedAdmin(c: any, next: () => Promise<Response | void>):
     return c.json({ error: "admin_unauthorized" }, 401);
   }
   c.set("adminAuthenticated", true);
-  return next();
-}
+  await next();
+});
+
+const authenticatedSync = createMiddleware<AppEnv>(async (c, next) => {
+  if (c.req.method === "OPTIONS") return next();
+  const token = bearerOrCookie(c);
+  const account = token ? await userForAccessToken(drizzle(c.env.DB), token) : undefined;
+  if (!account) {
+    logEvent("auth_rejected", { route: "/v1/sync", reason: "invalid_bearer" });
+    return c.json({ error: "unauthorized" }, 401);
+  }
+  const limited = await limitRequest(c.env.SYNC_RATE_LIMITER, account.user.id);
+  if (!limited) {
+    logEvent("rate_limited", {
+      route: "/v1/sync",
+      userIdPrefix: account.user.id.slice(0, 12),
+    });
+    return rateLimited(c);
+  }
+  c.set("userId", account.user.id);
+  c.set("user", account.user);
+  c.set("plan", account.plan);
+  await next();
+});
 
 function authCookies(c: any, tokens: { accessToken: string; refreshToken: string; accessExpiresAt: number; refreshExpiresAt: number }) {
   const secure = isSecureRequest(c.req.url);
@@ -738,12 +912,17 @@ function authCookies(c: any, tokens: { accessToken: string; refreshToken: string
   c.header("Set-Cookie", cookie(REFRESH_COOKIE, tokens.refreshToken, Math.ceil((tokens.refreshExpiresAt - Date.now()) / 1_000), secure), { append: true });
 }
 
-app.post("/v1/auth/login", async (c) => {
+app.post("/v1/auth/login", authRateLimit, async (c) => {
   const body = await requestJson(c);
   const email = typeof body?.email === "string" ? body.email.trim().toLowerCase() : "";
   const password = body?.password;
   const client: TokenClient = body?.client === "extension" ? "extension" : "web";
   if (!validEmail(email) || !validPassword(password)) return c.json({ error: "invalid_credentials" }, 401);
+  const emailAllowed = await limitRequest(c.env.AUTH_RATE_LIMITER, `login-email:${email}`);
+  if (!emailAllowed) {
+    logEvent("rate_limited", { route: "/v1/auth/login", reason: "email" });
+    return rateLimited(c);
+  }
   const db = drizzle(c.env.DB);
   const user = await db.select().from(users).where(eq(users.email, email)).limit(1).get();
   if (!user || user.status !== "active" || !user.passwordHash || !user.passwordSalt || !user.passwordIterations || !(await verifyPassword(password, user.passwordHash, user.passwordSalt, user.passwordIterations))) {
@@ -751,17 +930,19 @@ app.post("/v1/auth/login", async (c) => {
     return c.json({ error: "invalid_credentials" }, 401);
   }
   const now = Date.now();
+  await cleanupExpiredAuthData(db, now);
   const tokens = await issueTokens(db, user.id, client, now);
   await db.update(users).set({ lastLoginAt: now }).where(eq(users.id, user.id)).run();
   const plan = await getPlan(db, user.planId || DEFAULT_PLAN_ID);
+  const deviceCount = await countDevices(db, user.id);
   if (client === "web") {
     authCookies(c, tokens);
-    return c.json({ user: responseUser({ ...user, lastLoginAt: now }, plan) });
+    return c.json({ user: responseUser({ ...user, lastLoginAt: now }, plan, deviceCount) });
   }
-  return c.json({ user: responseUser({ ...user, lastLoginAt: now }, plan), ...tokens });
+  return c.json({ user: responseUser({ ...user, lastLoginAt: now }, plan, deviceCount), ...tokens });
 });
 
-app.post("/v1/auth/refresh", async (c) => {
+app.post("/v1/auth/refresh", authRateLimit, async (c) => {
   const body = await requestJson(c);
   const cookies = parseCookies(c.req.header("Cookie"));
   const raw = typeof body?.refreshToken === "string" ? body.refreshToken : cookies[REFRESH_COOKIE];
@@ -770,15 +951,17 @@ app.post("/v1/auth/refresh", async (c) => {
   const account = await userForRefreshToken(db, raw);
   if (!account) return c.json({ error: "unauthorized" }, 401);
   const now = Date.now();
+  await cleanupExpiredAuthData(db, now);
   await db.update(authTokens).set({ revokedAt: now }).where(eq(authTokens.id, account.token.id)).run();
   const client: TokenClient = body?.client === "extension" ? "extension" : account.token.client;
   const tokens = await issueTokens(db, account.user.id, client, now);
   await db.update(authTokens).set({ replacedBy: await sha256Hex(tokens.refreshToken) }).where(eq(authTokens.id, account.token.id)).run();
+  const deviceCount = await countDevices(db, account.user.id);
   if (client === "web") {
     authCookies(c, tokens);
-    return c.json({ user: responseUser(account.user, account.plan), ...tokens });
+    return c.json({ user: responseUser(account.user, account.plan, deviceCount), ...tokens });
   }
-  return c.json({ user: responseUser(account.user, account.plan), ...tokens });
+  return c.json({ user: responseUser(account.user, account.plan, deviceCount), ...tokens });
 });
 
 app.post("/v1/auth/logout", async (c) => {
@@ -796,9 +979,13 @@ app.post("/v1/auth/logout", async (c) => {
 app.use("/v1/auth/me", authenticatedUser);
 app.get("/v1/auth/me", async (c) => {
   const db = drizzle(c.env.DB);
-  const account = await userForAccessToken(db, bearerOrCookie(c)!);
-  if (!account) return c.json({ error: "unauthorized" }, 401);
-  return c.json({ user: responseUser(account.user, account.plan) });
+  return c.json({
+    user: responseUser(
+      c.get("user"),
+      c.get("plan"),
+      await countDevices(db, c.get("userId")),
+    ),
+  });
 });
 
 app.use("/v1/account", authenticatedUser);
@@ -809,7 +996,53 @@ app.get("/v1/account/overview", async (c) => {
     db.select({ count: sql<number>`count(*)` }).from(bookmarks).where(eq(bookmarks.userId, userId)).get(),
     db.select({ count: sql<number>`count(*)` }).from(historyEntries).where(eq(historyEntries.userId, userId)).get(),
   ]);
-  return c.json({ bookmarkCount: bookmarksCount?.count ?? 0, historyCount: historyCount?.count ?? 0 });
+  return c.json({
+    bookmarkCount: Number(bookmarksCount?.count ?? 0),
+    historyCount: Number(historyCount?.count ?? 0),
+  });
+});
+app.get("/v1/account/devices", async (c) => {
+  const userId = c.get("userId");
+  const rows = await drizzle(c.env.DB)
+    .select()
+    .from(devices)
+    .where(eq(devices.userId, userId))
+    .orderBy(desc(devices.lastSeenAt))
+    .all();
+  return c.json({
+    devices: rows.map((device) => ({
+      id: device.deviceId,
+      createdAt: device.createdAt,
+      lastSeenAt: device.lastSeenAt,
+    })),
+    deviceCount: rows.length,
+  });
+});
+app.delete("/v1/account/devices/:deviceId", async (c) => {
+  const userId = c.get("userId");
+  const deviceId = c.req.param("deviceId");
+  if (!isBoundedString(deviceId)) return c.json({ error: "invalid_device" }, 400);
+  const db = drizzle(c.env.DB);
+  await removeDevice(db, userId, deviceId);
+  return c.json({ ok: true, deviceCount: await countDevices(db, userId) });
+});
+app.delete("/v1/account/devices", async (c) => {
+  const userId = c.get("userId");
+  const db = drizzle(c.env.DB);
+  const now = Date.now();
+  await removeAllDevices(db, userId);
+  await db
+    .update(authTokens)
+    .set({ revokedAt: now })
+    .where(
+      and(
+        eq(authTokens.userId, userId),
+        eq(authTokens.client, "extension"),
+        isNull(authTokens.revokedAt),
+      ),
+    )
+    .run();
+  return c.json({ ok: true, deviceCount: 0 });
 });
 app.patch("/v1/account", async (c) => {
   const body = await requestJson(c);
@@ -827,7 +1060,13 @@ app.patch("/v1/account", async (c) => {
   await db.update(users).set({ ...(displayName === undefined ? {} : { displayName }), ...(email === undefined ? {} : { email }) }).where(eq(users.id, userId)).run();
   const account = await db.select().from(users).where(eq(users.id, userId)).limit(1).get();
   if (!account) return c.json({ error: "unauthorized" }, 401);
-  return c.json({ user: responseUser(account, await getPlan(db, account.planId || DEFAULT_PLAN_ID)) });
+  return c.json({
+    user: responseUser(
+      account,
+      await getPlan(db, account.planId || DEFAULT_PLAN_ID),
+      await countDevices(db, userId),
+    ),
+  });
 });
 
 app.get("/auth/authorize", (c) => {
@@ -855,7 +1094,7 @@ app.post("/v1/auth/authorize/approve", async (c) => {
   return c.json({ redirect: `${redirectUri}?${new URLSearchParams({ code, state }).toString()}` });
 });
 
-app.post("/v1/auth/token", async (c) => {
+app.post("/v1/auth/token", authRateLimit, async (c) => {
   const body = await requestJson(c);
   const code = body?.code;
   const verifier = body?.codeVerifier;
@@ -869,11 +1108,16 @@ app.post("/v1/auth/token", async (c) => {
   if (consumed.meta.changes === 0) return c.json({ error: "invalid_grant" }, 400);
   const user = await db.select().from(users).where(eq(users.id, authCode.userId)).limit(1).get();
   if (!user || user.status !== "active") return c.json({ error: "unauthorized" }, 401);
+  const now = Date.now();
+  await cleanupExpiredAuthData(db, now);
   const plan = await getPlan(db, user.planId || DEFAULT_PLAN_ID);
-  return c.json({ user: responseUser(user, plan), ...(await issueTokens(db, user.id, "extension", Date.now())) });
+  return c.json({
+    user: responseUser(user, plan, await countDevices(db, user.id)),
+    ...(await issueTokens(db, user.id, "extension", now)),
+  });
 });
 
-app.post("/v1/admin/login", async (c) => {
+app.post("/v1/admin/login", adminRateLimit, async (c) => {
   const body = await requestJson(c);
   const password = body?.password;
   const salt = c.env.ADMIN_PASSWORD_SALT;
@@ -882,9 +1126,11 @@ app.post("/v1/admin/login", async (c) => {
     logEvent("admin_auth_rejected", { reason: "invalid_credentials" });
     return c.json({ error: "invalid_credentials" }, 401);
   }
+  const db = drizzle(c.env.DB);
   const raw = randomToken();
   const now = Date.now();
-  await drizzle(c.env.DB).insert(adminSessions).values({ id: randomToken(16), tokenHash: await sha256Hex(raw), createdAt: now, expiresAt: now + ADMIN_SESSION_TTL }).run();
+  await cleanupExpiredAuthData(db, now);
+  await db.insert(adminSessions).values({ id: randomToken(16), tokenHash: await sha256Hex(raw), createdAt: now, expiresAt: now + ADMIN_SESSION_TTL }).run();
   c.header("Set-Cookie", cookie(ADMIN_COOKIE, raw, ADMIN_SESSION_TTL / 1_000, isSecureRequest(c.req.url), "Strict"));
   return c.json({ admin: true, expiresAt: now + ADMIN_SESSION_TTL });
 });
@@ -902,20 +1148,87 @@ app.post("/v1/admin/logout", async (c) => {
 app.use("/v1/admin/overview", authenticatedAdmin);
 app.get("/v1/admin/overview", async (c) => {
   const db = drizzle(c.env.DB);
-  const usersCount = await db.select({ count: sql<number>`count(*)` }).from(users).get();
-  const activeUsers = await db.select({ count: sql<number>`count(*)` }).from(users).where(eq(users.status, "active")).get();
-  const devices = await db.select().from(users).all();
-  const activeTokens = await db.select({ count: sql<number>`count(*)` }).from(authTokens).where(and(eq(authTokens.kind, "access"), isNull(authTokens.revokedAt), gt(authTokens.expiresAt, Date.now()))).get();
-  return c.json({ users: usersCount?.count ?? 0, activeUsers: activeUsers?.count ?? 0, devices: devices.reduce((total, user) => total + user.deviceIds.length, 0), activeSessions: activeTokens?.count ?? 0 });
+  const [usersCount, activeUsers, deviceCount, activeTokens] = await Promise.all([
+    db.select({ count: sql<number>`count(*)` }).from(users).get(),
+    db.select({ count: sql<number>`count(*)` }).from(users).where(eq(users.status, "active")).get(),
+    db.select({ count: sql<number>`count(*)` }).from(devices).get(),
+    db
+      .select({ count: sql<number>`count(*)` })
+      .from(authTokens)
+      .where(
+        and(
+          eq(authTokens.kind, "access"),
+          isNull(authTokens.revokedAt),
+          gt(authTokens.expiresAt, Date.now()),
+        ),
+      )
+      .get(),
+  ]);
+  return c.json({
+    users: Number(usersCount?.count ?? 0),
+    activeUsers: Number(activeUsers?.count ?? 0),
+    devices: Number(deviceCount?.count ?? 0),
+    activeSessions: Number(activeTokens?.count ?? 0),
+  });
 });
 
 app.use("/v1/admin/users", authenticatedAdmin);
 app.get("/v1/admin/users", async (c) => {
   const db = drizzle(c.env.DB);
-  const query = c.req.query("query")?.trim().toLowerCase();
-  const rows = await db.select().from(users).orderBy(desc(users.registeredAt)).limit(500).all();
-  const filtered = query ? rows.filter((user) => user.email?.toLowerCase().includes(query) || user.displayName.toLowerCase().includes(query) || user.id.includes(query)) : rows;
-  return c.json({ users: filtered.map((user) => ({ id: user.id, email: user.email, displayName: user.displayName, planId: user.planId, status: user.status, deviceCount: user.deviceIds.length, registeredAt: user.registeredAt, lastLoginAt: user.lastLoginAt })) });
+  const query = c.req.query("query")?.trim() ?? "";
+  const requestedPage = Number(c.req.query("page") ?? "1");
+  const requestedPageSize = Number(c.req.query("pageSize") ?? "50");
+  const page = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1;
+  const pageSize = Number.isSafeInteger(requestedPageSize)
+    ? Math.min(Math.max(requestedPageSize, 1), 100)
+    : 50;
+  const condition = query
+    ? or(
+        like(users.email, `%${query}%`),
+        like(users.displayName, `%${query}%`),
+        like(users.id, `%${query}%`),
+      )
+    : undefined;
+  const totalRow = await (condition
+    ? db.select({ count: sql<number>`count(*)` }).from(users).where(condition).get()
+    : db.select({ count: sql<number>`count(*)` }).from(users).get());
+  const total = Number(totalRow?.count ?? 0);
+  const rows = await (condition
+    ? db.select().from(users).where(condition)
+    : db.select().from(users)
+  )
+    .orderBy(desc(users.registeredAt))
+    .limit(pageSize)
+    .offset((page - 1) * pageSize)
+    .all();
+  const ids = rows.map((user) => user.id);
+  const deviceCounts = ids.length
+    ? await db
+        .select({ userId: devices.userId, count: sql<number>`count(*)` })
+        .from(devices)
+        .where(inArray(devices.userId, ids))
+        .groupBy(devices.userId)
+        .all()
+    : [];
+  const countByUser = new Map(
+    deviceCounts.map((row) => [row.userId, Number(row.count)]),
+  );
+  return c.json({
+    users: rows.map((user) => ({
+      id: user.id,
+      email: user.email,
+      displayName: user.displayName,
+      planId: user.planId,
+      status: user.status,
+      deviceCount: countByUser.get(user.id) ?? 0,
+      registeredAt: user.registeredAt,
+      lastLoginAt: user.lastLoginAt,
+    })),
+    total,
+    page,
+    pageSize,
+    totalPages: Math.max(1, Math.ceil(total / pageSize)),
+  });
 });
 
 app.post("/v1/admin/users", async (c) => {
@@ -935,9 +1248,9 @@ app.post("/v1/admin/users", async (c) => {
   const salt = randomToken(16);
   const now = Date.now();
   const id = randomToken(16);
-  await db.insert(users).values({ id, registeredAt: now, email, displayName, passwordHash: await hashPassword(password, salt), passwordSalt: salt, passwordIterations: PASSWORD_ITERATIONS, status: "active", deviceIds: [], planId, revision: 0 }).run();
+  await db.insert(users).values({ id, registeredAt: now, email, displayName, passwordHash: await hashPassword(password, salt), passwordSalt: salt, passwordIterations: PASSWORD_ITERATIONS, status: "active", planId, revision: 0 }).run();
   const user = await db.select().from(users).where(eq(users.id, id)).limit(1).get();
-  return c.json({ user: user ? responseUser(user, plan) : undefined }, 201);
+  return c.json({ user: user ? responseUser(user, plan, 0) : undefined }, 201);
 });
 
 app.patch("/v1/admin/users/:id", async (c) => {
@@ -955,7 +1268,13 @@ app.patch("/v1/admin/users/:id", async (c) => {
   if (status === "disabled") await db.update(authTokens).set({ revokedAt: Date.now() }).where(and(eq(authTokens.userId, id), isNull(authTokens.revokedAt))).run();
   const updated = await db.select().from(users).where(eq(users.id, id)).limit(1).get();
   if (!updated) return c.json({ error: "user_not_found" }, 404);
-  return c.json({ user: responseUser(updated, await getPlan(db, updated.planId || DEFAULT_PLAN_ID)) });
+  return c.json({
+    user: responseUser(
+      updated,
+      await getPlan(db, updated.planId || DEFAULT_PLAN_ID),
+      await countDevices(db, id),
+    ),
+  });
 });
 
 app.post("/v1/admin/users/:id/password-reset", async (c) => {
@@ -972,22 +1291,7 @@ app.post("/v1/admin/users/:id/password-reset", async (c) => {
   return c.json({ ok: true });
 });
 
-app.use("/v1/sync", async (c, next) => {
-  if (c.req.method === "OPTIONS") return next();
-  const token = bearerOrCookie(c);
-  const account = token ? await userForAccessToken(drizzle(c.env.DB), token) : undefined;
-  if (!account) {
-    logEvent("auth_rejected", { route: "/v1/sync", reason: "invalid_bearer" });
-    return c.json({ error: "unauthorized" }, 401);
-  }
-  const limited = await c.env.SYNC_RATE_LIMITER.limit({ key: account.user.id });
-  if (!limited.success) {
-    logEvent("rate_limited", { route: "/v1/sync", userIdPrefix: account.user.id.slice(0, 12) });
-    return c.json({ error: "rate_limited" }, 429, { "Retry-After": "60" });
-  }
-  c.set("userId", account.user.id);
-  return next();
-});
+app.use("/v1/sync", authenticatedSync);
 
 app.post("/v1/sync", async (c) => {
   const contentLength = Number(c.req.header("Content-Length") ?? 0);
@@ -1013,7 +1317,7 @@ app.post("/v1/sync", async (c) => {
   const now = Date.now();
 
   const applied = await db.transaction(async (tx) => {
-    const account = await ensureUser(tx, userId, payload.deviceId);
+    const account = await ensureUser(tx, userId, payload.deviceId, now);
     await acknowledgeDeletions(
       tx,
       userId,
@@ -1035,9 +1339,9 @@ app.post("/v1/sync", async (c) => {
       if (claimed.meta.changes === 0) continue;
 
       if (change.operation === "delete") {
-        await applyDelete(tx, account.user, change, account.user.deviceIds, now);
+        await applyDelete(tx, account.user, change, account.deviceIds, now);
       } else {
-        await applyUpsert(tx, account.user, account.plan, change, account.user.deviceIds, now);
+        await applyUpsert(tx, account.user, account.plan, change, account.deviceIds, now);
       }
     }
 
@@ -1132,7 +1436,7 @@ app.post("/v1/sync", async (c) => {
     route: "/v1/sync",
     userIdPrefix: userId.slice(0, 12),
     plan: account.plan.id,
-    deviceCount: account.user.deviceIds.length,
+    deviceCount: account.deviceIds.length,
     inputChanges: payload.changes.length,
     outputChanges: changes.length,
     cursor: nextCursor,

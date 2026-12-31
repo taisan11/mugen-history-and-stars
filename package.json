@@ -15,8 +15,8 @@
     "db:mg": "bun run --filter '@mugen-history-and-stars/server' db:mg"
   },
   "devDependencies": {
-    "oxfmt": "^0.72.0",
-    "oxlint": "^1.87.0",
-    "typescript": "~7.0.2"
+    "oxfmt": "^0.85.0",
+    "oxlint": "^1.100.0",
+    "typescript": "~7.1.2"
   }
 }

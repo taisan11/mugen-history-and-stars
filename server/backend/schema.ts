@@ -19,10 +19,23 @@ export const users = sqliteTable("users", {
     .notNull()
     .default("active"),
   lastLoginAt: integer("last_login_at"),
-  deviceIds: text("device_ids", { mode: "json" }).$type<string[]>().notNull(),
   planId: text("plan_id").notNull().default("free"),
   revision: integer("revision").notNull().default(0),
 });
+
+export const devices = sqliteTable(
+  "devices",
+  {
+    userId: text("user_id").notNull(),
+    deviceId: text("device_id").notNull(),
+    createdAt: integer("created_at").notNull(),
+    lastSeenAt: integer("last_seen_at").notNull(),
+  },
+  (table) => ({
+    pk: primaryKey({ columns: [table.userId, table.deviceId] }),
+    userLastSeenIdx: index("devices_user_last_seen_idx").on(table.userId, table.lastSeenAt),
+  }),
+);
 
 export const authTokens = sqliteTable(
   "auth_tokens",
@@ -167,6 +180,7 @@ export const syncOperations = sqliteTable(
 );
 
 export type User = typeof users.$inferSelect;
+export type Device = typeof devices.$inferSelect;
 export type Plan = typeof plans.$inferSelect;
 export type AuthToken = typeof authTokens.$inferSelect;
 export type Bookmark = typeof bookmarks.$inferSelect;

@@ -3,7 +3,7 @@
     "target": "es2023",
     "module": "esnext",
     "jsx": "preserve",
-    "jsxImportSource": "solid-js",
+    "jsxImportSource": "@solidjs/web",
     "lib": ["ES2023", "DOM"],
     "types": ["@cloudflare/workers-types", "vite/client"],
     "skipLibCheck": true,
@@ -21,5 +21,5 @@
     "erasableSyntaxOnly": true,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["backend", "frontend", "vite.config.ts"]
+  "include": ["backend", "frontend", "vite.config.ts", "cloudflare.config.ts", ".cloudflare/types"]
 }

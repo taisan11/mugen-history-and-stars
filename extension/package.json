@@ -9,7 +9,7 @@
     "preview": "vite preview"
   },
   "devDependencies": {
-    "@taisan11/vite-plugin-webext": "^0.6.5",
-    "vite": "^8.3.5"
+    "@taisan11/vite-plugin-webext": "^0.8.0",
+    "vite": "^8.4.6"
   }
 }
