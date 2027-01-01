@@ -13,6 +13,7 @@
     "db:mg": "cf d1 migrations apply a54bb4ca-2638-4731-af06-8ee3d0878c2a --dir drizzle --local"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "@solidjs/web": "^2.0.6",
     "drizzle-orm": "^0.45.4",
     "hono": "^5.0.7",

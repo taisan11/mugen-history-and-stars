@@ -163,6 +163,23 @@ export const deletionEventDevices = sqliteTable(
   }),
 );
 
+export const personalAccessTokens = sqliteTable(
+  "personal_access_tokens",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id").notNull(),
+    name: text("name").notNull().default(""),
+    tokenPrefix: text("token_prefix").notNull(),
+    tokenHash: text("token_hash").notNull().unique(),
+    createdAt: integer("created_at").notNull(),
+    lastUsedAt: integer("last_used_at"),
+    revokedAt: integer("revoked_at"),
+  },
+  (table) => ({
+    userIdx: index("personal_access_tokens_user_idx").on(table.userId, table.revokedAt),
+  }),
+);
+
 export const syncOperations = sqliteTable(
   "sync_operations",
   {
@@ -186,3 +203,4 @@ export type AuthToken = typeof authTokens.$inferSelect;
 export type Bookmark = typeof bookmarks.$inferSelect;
 export type HistoryEntry = typeof historyEntries.$inferSelect;
 export type DeletionEvent = typeof deletionEvents.$inferSelect;
+export type PersonalAccessToken = typeof personalAccessTokens.$inferSelect;

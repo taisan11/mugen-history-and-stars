@@ -11,7 +11,7 @@ export default defineConfig({
     },
     assets: {
       notFoundHandling: "single-page-application",
-      runWorkerFirst: ["/v1/*", "/auth/authorize", "/health"],
+      runWorkerFirst: ["/v1/*", "/auth/authorize", "/mcp", "/health"],
     },
     domains: ["mugengen.taisan11.dev"],
     env: {
@@ -37,6 +37,13 @@ export default defineConfig({
         namespace: "1003",
         simple: {
           limit: 10,
+          period: 60,
+        },
+      }),
+      MCP_RATE_LIMITER: bindings.rateLimit({
+        namespace: "1004",
+        simple: {
+          limit: 120,
           period: 60,
         },
       }),

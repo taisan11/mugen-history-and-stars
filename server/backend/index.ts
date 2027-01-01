@@ -31,10 +31,12 @@ import {
   deletionEvents,
   devices,
   historyEntries,
+  personalAccessTokens,
   plans,
   syncOperations,
   users,
 } from "./schema.ts";
+import { handleMcpRequest, type McpContext } from "./mcp.ts";
 
 export interface Env {
   DB: D1Database;
@@ -42,6 +44,7 @@ export interface Env {
   SYNC_RATE_LIMITER: RateLimit;
   AUTH_RATE_LIMITER: RateLimit;
   ADMIN_RATE_LIMITER: RateLimit;
+  MCP_RATE_LIMITER: RateLimit;
   ADMIN_PASSWORD_SALT?: string;
   ADMIN_PASSWORD_SHA256?: string;
 }
@@ -53,6 +56,7 @@ type AppEnv = {
     user: typeof users.$inferSelect;
     plan: typeof plans.$inferSelect;
     adminAuthenticated: boolean;
+    mcpActorId: string;
   };
 };
 
@@ -87,6 +91,9 @@ const MAX_FAVICON_LENGTH = 65_536;
 const SERVER_DEVICE_ID = "\uffff";
 const MAX_HISTORY_PRUNE_PER_SYNC = 1_000;
 const DEFAULT_PLAN_ID = "free";
+const PERSONAL_ACCESS_TOKEN_PREFIX = "mgn_pat_";
+const MAX_PERSONAL_ACCESS_TOKENS = 20;
+const MAX_PERSONAL_ACCESS_TOKEN_NAME = 100;
 
 function isLimited(value: number): boolean {
   return value >= 0;
@@ -255,6 +262,31 @@ async function userForRefreshToken(db: DatabaseExecutor, token: string, now = Da
   const user = await db.select().from(users).where(eq(users.id, tokenRow.userId)).limit(1).get();
   if (!user || user.status !== "active") return undefined;
   const plan = await getPlan(db, user.planId || DEFAULT_PLAN_ID);
+  return { token: tokenRow, user, plan };
+}
+
+async function userForPersonalAccessToken(
+  db: DatabaseExecutor,
+  token: string,
+  now = Date.now(),
+) {
+  if (!token.startsWith(PERSONAL_ACCESS_TOKEN_PREFIX)) return undefined;
+  const tokenHash = await sha256Hex(token);
+  const tokenRow = await db
+    .select()
+    .from(personalAccessTokens)
+    .where(eq(personalAccessTokens.tokenHash, tokenHash))
+    .limit(1)
+    .get();
+  if (!tokenRow || tokenRow.revokedAt !== null) return undefined;
+  const user = await db.select().from(users).where(eq(users.id, tokenRow.userId)).limit(1).get();
+  if (!user || user.status !== "active") return undefined;
+  const plan = await getPlan(db, user.planId || DEFAULT_PLAN_ID);
+  await db
+    .update(personalAccessTokens)
+    .set({ lastUsedAt: now })
+    .where(eq(personalAccessTokens.id, tokenRow.id))
+    .run();
   return { token: tokenRow, user, plan };
 }
 
@@ -800,7 +832,15 @@ app.use("*", async (c, next) => {
   const origins = configuredOrigins(c.env.CORS_ORIGINS);
   return cors({
     origin: (origin) => (allowedOrigin(origin, origins) ? origin : undefined),
-    allowHeaders: ["Authorization", "Content-Type"],
+    allowHeaders: [
+      "Authorization",
+      "Content-Type",
+      "Accept",
+      "MCP-Protocol-Version",
+      "Mcp-Session-Id",
+      "Last-Event-ID",
+    ],
+    exposeHeaders: ["MCP-Protocol-Version", "Mcp-Session-Id"],
     allowMethods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     credentials: true,
     maxAge: 86_400,
@@ -906,6 +946,39 @@ const authenticatedSync = createMiddleware<AppEnv>(async (c, next) => {
   await next();
 });
 
+const authenticatedMcp = createMiddleware<AppEnv>(async (c, next) => {
+  if (c.req.method === "OPTIONS") return next();
+  const authorization = c.req.header("Authorization");
+  const match = authorization?.match(/^Bearer\s+(\S+)$/i);
+  const token = match?.[1];
+  if (!token || token.length > 512) return c.json({ error: "unauthorized" }, 401);
+  const account = await userForPersonalAccessToken(drizzle(c.env.DB), token);
+  if (!account) {
+    logEvent("auth_rejected", { route: "/mcp", reason: "invalid_pat" });
+    return c.json({ error: "unauthorized" }, 401);
+  }
+  const limited = await limitRequest(c.env.MCP_RATE_LIMITER, `mcp:${account.token.id}`);
+  if (!limited) {
+    logEvent("rate_limited", { route: "/mcp" });
+    return rateLimited(c);
+  }
+  c.set("userId", account.user.id);
+  c.set("user", account.user);
+  c.set("plan", account.plan);
+  c.set("mcpActorId", `mcp:${account.token.id}`);
+  await next();
+});
+
+app.all("/mcp", authenticatedMcp, async (c) => {
+  const ctx: McpContext = {
+    db: drizzle(c.env.DB),
+    userId: c.get("userId"),
+    plan: c.get("plan"),
+    actorId: c.get("mcpActorId"),
+  };
+  return handleMcpRequest(c.req.raw, ctx);
+});
+
 function authCookies(c: any, tokens: { accessToken: string; refreshToken: string; accessExpiresAt: number; refreshExpiresAt: number }) {
   const secure = isSecureRequest(c.req.url);
   c.header("Set-Cookie", cookie(ACCESS_COOKIE, tokens.accessToken, Math.ceil((tokens.accessExpiresAt - Date.now()) / 1_000), secure));
@@ -989,6 +1062,7 @@ app.get("/v1/auth/me", async (c) => {
 });
 
 app.use("/v1/account", authenticatedUser);
+app.use("/v1/account/*", authenticatedUser);
 app.get("/v1/account/overview", async (c) => {
   const userId = c.get("userId");
   const db = drizzle(c.env.DB);
@@ -1067,6 +1141,97 @@ app.patch("/v1/account", async (c) => {
       await countDevices(db, userId),
     ),
   });
+});
+
+app.get("/v1/account/tokens", async (c) => {
+  const userId = c.get("userId");
+  const rows = await drizzle(c.env.DB)
+    .select({
+      id: personalAccessTokens.id,
+      name: personalAccessTokens.name,
+      tokenPrefix: personalAccessTokens.tokenPrefix,
+      createdAt: personalAccessTokens.createdAt,
+      lastUsedAt: personalAccessTokens.lastUsedAt,
+    })
+    .from(personalAccessTokens)
+    .where(and(eq(personalAccessTokens.userId, userId), isNull(personalAccessTokens.revokedAt)))
+    .orderBy(desc(personalAccessTokens.createdAt))
+    .all();
+  return c.json({ tokens: rows });
+});
+app.post("/v1/account/tokens", async (c) => {
+  const body = await requestJson(c);
+  const userId = c.get("userId");
+  const rawName = body?.name;
+  const name = typeof rawName === "string" ? rawName.trim() : "";
+  if (name.length > MAX_PERSONAL_ACCESS_TOKEN_NAME) {
+    return c.json({ error: "invalid_token_name" }, 400);
+  }
+  const db = drizzle(c.env.DB);
+  const countResult = await db
+    .select({ count: sql<number>`count(*)` })
+    .from(personalAccessTokens)
+    .where(and(eq(personalAccessTokens.userId, userId), isNull(personalAccessTokens.revokedAt)))
+    .get();
+  if (Number(countResult?.count ?? 0) >= MAX_PERSONAL_ACCESS_TOKENS) {
+    return c.json({ error: "token_limit_reached" }, 409);
+  }
+  const now = Date.now();
+  const id = randomToken(16);
+  const secret = `${PERSONAL_ACCESS_TOKEN_PREFIX}${randomToken(32)}`;
+  const tokenPrefix = secret.slice(0, PERSONAL_ACCESS_TOKEN_PREFIX.length + 8);
+  const tokenName = name || "MCP";
+  await db
+    .insert(personalAccessTokens)
+    .values({
+      id,
+      userId,
+      name: tokenName,
+      tokenPrefix,
+      tokenHash: await sha256Hex(secret),
+      createdAt: now,
+      lastUsedAt: null,
+      revokedAt: null,
+    })
+    .run();
+  return c.json(
+    {
+      token: secret,
+      tokenInfo: {
+        id,
+        name: tokenName,
+        tokenPrefix,
+        createdAt: now,
+        lastUsedAt: null,
+      },
+    },
+    201,
+  );
+});
+app.delete("/v1/account/tokens/:tokenId", async (c) => {
+  const userId = c.get("userId");
+  const tokenId = c.req.param("tokenId");
+  if (!isBoundedString(tokenId)) return c.json({ error: "invalid_token" }, 400);
+  const db = drizzle(c.env.DB);
+  const existing = await db
+    .select({ id: personalAccessTokens.id })
+    .from(personalAccessTokens)
+    .where(
+      and(
+        eq(personalAccessTokens.id, tokenId),
+        eq(personalAccessTokens.userId, userId),
+        isNull(personalAccessTokens.revokedAt),
+      ),
+    )
+    .limit(1)
+    .get();
+  if (!existing) return c.json({ error: "token_not_found" }, 404);
+  await db
+    .update(personalAccessTokens)
+    .set({ revokedAt: Date.now() })
+    .where(eq(personalAccessTokens.id, tokenId))
+    .run();
+  return c.json({ ok: true });
 });
 
 app.get("/auth/authorize", (c) => {
@@ -1173,6 +1338,7 @@ app.get("/v1/admin/overview", async (c) => {
 });
 
 app.use("/v1/admin/users", authenticatedAdmin);
+app.use("/v1/admin/users/*", authenticatedAdmin);
 app.get("/v1/admin/users", async (c) => {
   const db = drizzle(c.env.DB);
   const query = c.req.query("query")?.trim() ?? "";
@@ -1316,40 +1482,50 @@ app.post("/v1/sync", async (c) => {
   const db = drizzle(c.env.DB);
   const now = Date.now();
 
-  const applied = await db.transaction(async (tx) => {
-    const account = await ensureUser(tx, userId, payload.deviceId, now);
-    await acknowledgeDeletions(
-      tx,
-      userId,
-      payload.deviceId,
-      payload.acknowledgedDeletionIds ?? [],
-      now,
-    );
+  // D1 rejects explicit BEGIN/COMMIT outside of db.batch(), so apply changes
+  // sequentially and record the idempotency key only after a change succeeds.
+  // The LWW comparisons in applyDelete/applyUpsert make retries a no-op.
+  const account = await ensureUser(db, userId, payload.deviceId, now);
+  await acknowledgeDeletions(
+    db,
+    userId,
+    payload.deviceId,
+    payload.acknowledgedDeletionIds ?? [],
+    now,
+  );
 
-    for (const change of payload.changes) {
-      const claimed = await tx
-        .insert(syncOperations)
-        .values({
-          userId,
-          operationId: change.operationId,
-          receivedAt: now,
-        })
-        .onConflictDoNothing({ target: [syncOperations.userId, syncOperations.operationId] })
-        .run();
-      if (claimed.meta.changes === 0) continue;
+  for (const change of payload.changes) {
+    const processed = await db
+      .select({ operationId: syncOperations.operationId })
+      .from(syncOperations)
+      .where(
+        and(
+          eq(syncOperations.userId, userId),
+          eq(syncOperations.operationId, change.operationId),
+        ),
+      )
+      .limit(1)
+      .get();
+    if (processed) continue;
 
-      if (change.operation === "delete") {
-        await applyDelete(tx, account.user, change, account.deviceIds, now);
-      } else {
-        await applyUpsert(tx, account.user, account.plan, change, account.deviceIds, now);
-      }
+    if (change.operation === "delete") {
+      await applyDelete(db, account.user, change, account.deviceIds, now);
+    } else {
+      await applyUpsert(db, account.user, account.plan, change, account.deviceIds, now);
     }
+    await db
+      .insert(syncOperations)
+      .values({
+        userId,
+        operationId: change.operationId,
+        receivedAt: now,
+      })
+      .onConflictDoNothing({ target: [syncOperations.userId, syncOperations.operationId] })
+      .run();
+  }
 
-    const prunedHistory = await pruneHistory(tx, account.user, account.plan);
-    const cleanedOperations = await cleanupOperationLog(tx, userId, account.plan, now);
-    return { account, prunedHistory, cleanedOperations };
-  });
-  const { account, prunedHistory, cleanedOperations } = applied;
+  const prunedHistory = await pruneHistory(db, account.user, account.plan);
+  const cleanedOperations = await cleanupOperationLog(db, userId, account.plan, now);
   if (prunedHistory > 0 || cleanedOperations > 0) {
     logEvent("maintenance_completed", {
       route: "/v1/sync",

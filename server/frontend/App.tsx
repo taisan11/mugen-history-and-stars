@@ -161,7 +161,77 @@ function Account(props: { user: User; onUpdate: (user: User) => void }) {
     return "このデバイスを同期対象から削除します。次回このデバイスで同期すると再登録されます。";
   };
 
-  return <><div class="page-heading"><div><span class="eyebrow">ACCOUNT</span><h1>アカウント管理</h1><p>プロフィール情報を更新できます。</p></div></div><form class="panel account-form" onSubmit={save}><div class="panel-heading"><div><span class="eyebrow">PROFILE</span><h2>プロフィール</h2></div></div><div class="field-root"><label for="account-display-name">表示名</label><input id="account-display-name" required value={name()} onInput={(event) => setName(event.currentTarget.value)} /></div><div class="field-root"><label for="account-email">メールアドレス</label><input id="account-email" type="email" required value={email()} onInput={(event) => setEmail(event.currentTarget.value)} /></div><div class="form-actions"><button class="primary-button" disabled={busy()}>{busy() ? "保存中…" : "変更を保存"}</button></div><Show when={error()}><div class="error-message">{error()}</div></Show><Show when={notice()}><p class="form-hint">{notice()}</p></Show></form><section class="content-grid account-grid"><article class="panel"><div class="panel-heading"><div><span class="eyebrow">SYNC SETTINGS</span><h2>同期設定</h2></div></div><div class="field-root"><label for="account-server-url">サーバーURL</label><input id="account-server-url" value={location.origin} readonly /></div><p class="form-hint">このURLを拡張機能のサーバーURLに設定してログインしてください。</p></article><article class="panel danger-panel"><div class="panel-heading"><div><span class="eyebrow">ACCOUNT STATUS</span><h2>アカウント状態</h2></div></div><p>状態: <strong>{props.user.status === "active" ? "有効" : "無効"}</strong></p><p>プラン変更やパスワード再設定は管理者に依頼してください。</p></article></section><article class="panel device-panel"><div class="panel-heading"><div><span class="eyebrow">DEVICES</span><h2>同期デバイス</h2></div><button class="secondary-button" disabled={devices().length === 0} onClick={() => setConfirmTarget({ kind: "removeAll" })}>全デバイスをログアウト</button></div><p>登録済みデバイス: <strong>{props.user.deviceCount} / {props.user.plan.maxDevices ?? "∞"}</strong></p><Show when={devicesError()}><div class="error-message">{devicesError()}</div></Show><Show when={devicesNotice()}><p class="form-hint">{devicesNotice()}</p></Show><Show when={!devicesLoading()} fallback={<p class="form-hint">読み込み中…</p>}><Show when={devices().length > 0} fallback={<p class="form-hint">登録されているデバイスはありません。</p>}><div class="device-list"><For each={devices()}>{(device) => <div class="device-row"><div><code title={device.id}>{device.id.slice(0, 18)}…</code><small>最終利用: {new Date(device.lastSeenAt).toLocaleString("ja-JP")}</small></div><button class="secondary-button" onClick={() => setConfirmTarget({ kind: "remove", device })}>削除</button></div>}</For></div></Show></Show></article><Dialog open={confirmTarget() !== null} onClose={() => setConfirmTarget(null)} title={dialogTitle()} description={dialogDescription()}><div class="dialog-actions"><button type="button" class="secondary-button" onClick={() => setConfirmTarget(null)}>キャンセル</button><button type="button" class="danger-button" onClick={() => void confirmRemoveDevices()}>{confirmTarget()?.kind === "removeAll" ? "全デバイスをログアウト" : "削除"}</button></div></Dialog></>;
+  return <><div class="page-heading"><div><span class="eyebrow">ACCOUNT</span><h1>アカウント管理</h1><p>プロフィール情報を更新できます。</p></div></div><form class="panel account-form" onSubmit={save}><div class="panel-heading"><div><span class="eyebrow">PROFILE</span><h2>プロフィール</h2></div></div><div class="field-root"><label for="account-display-name">表示名</label><input id="account-display-name" required value={name()} onInput={(event) => setName(event.currentTarget.value)} /></div><div class="field-root"><label for="account-email">メールアドレス</label><input id="account-email" type="email" required value={email()} onInput={(event) => setEmail(event.currentTarget.value)} /></div><div class="form-actions"><button class="primary-button" disabled={busy()}>{busy() ? "保存中…" : "変更を保存"}</button></div><Show when={error()}><div class="error-message">{error()}</div></Show><Show when={notice()}><p class="form-hint">{notice()}</p></Show></form><section class="content-grid account-grid"><article class="panel"><div class="panel-heading"><div><span class="eyebrow">SYNC SETTINGS</span><h2>同期設定</h2></div></div><div class="field-root"><label for="account-server-url">サーバーURL</label><input id="account-server-url" value={location.origin} readonly /></div><p class="form-hint">このURLを拡張機能のサーバーURLに設定してログインしてください。</p></article><article class="panel danger-panel"><div class="panel-heading"><div><span class="eyebrow">ACCOUNT STATUS</span><h2>アカウント状態</h2></div></div><p>状態: <strong>{props.user.status === "active" ? "有効" : "無効"}</strong></p><p>プラン変更やパスワード再設定は管理者に依頼してください。</p></article></section><article class="panel device-panel"><div class="panel-heading"><div><span class="eyebrow">DEVICES</span><h2>同期デバイス</h2></div><button class="secondary-button" disabled={devices().length === 0} onClick={() => setConfirmTarget({ kind: "removeAll" })}>全デバイスをログアウト</button></div><p>登録済みデバイス: <strong>{props.user.deviceCount} / {props.user.plan.maxDevices ?? "∞"}</strong></p><Show when={devicesError()}><div class="error-message">{devicesError()}</div></Show><Show when={devicesNotice()}><p class="form-hint">{devicesNotice()}</p></Show><Show when={!devicesLoading()} fallback={<p class="form-hint">読み込み中…</p>}><Show when={devices().length > 0} fallback={<p class="form-hint">登録されているデバイスはありません。</p>}><div class="device-list"><For each={devices()}>{(device) => <div class="device-row"><div><code title={device.id}>{device.id.slice(0, 18)}…</code><small>最終利用: {new Date(device.lastSeenAt).toLocaleString("ja-JP")}</small></div><button class="secondary-button" onClick={() => setConfirmTarget({ kind: "remove", device })}>削除</button></div>}</For></div></Show></Show></article><Dialog open={confirmTarget() !== null} onClose={() => setConfirmTarget(null)} title={dialogTitle()} description={dialogDescription()}><div class="dialog-actions"><button type="button" class="secondary-button" onClick={() => setConfirmTarget(null)}>キャンセル</button><button type="button" class="danger-button" onClick={() => void confirmRemoveDevices()}>{confirmTarget()?.kind === "removeAll" ? "全デバイスをログアウト" : "削除"}</button></div></Dialog><AccessTokens /></>;
+}
+
+type PersonalAccessToken = { id: string; name: string; tokenPrefix: string; createdAt: number; lastUsedAt: number | null };
+
+function AccessTokens() {
+  const [tokens, setTokens] = createSignal<PersonalAccessToken[]>([]);
+  const [loading, setLoading] = createSignal(true);
+  const [name, setName] = createSignal("");
+  const [created, setCreated] = createSignal("");
+  const [error, setError] = createSignal("");
+  const [notice, setNotice] = createSignal("");
+  const [busy, setBusy] = createSignal(false);
+  const [revokeTarget, setRevokeTarget] = createSignal<PersonalAccessToken | null>(null);
+
+  const load = async () => {
+    setLoading(true);
+    try {
+      const result = await api("/v1/account/tokens");
+      setTokens((result.tokens ?? []) as PersonalAccessToken[]);
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "トークンの読み込みに失敗しました");
+    } finally {
+      setLoading(false);
+    }
+  };
+  onSettled(() => { void load(); });
+
+  const create = async (event: SubmitEvent) => {
+    event.preventDefault();
+    setBusy(true); setError(""); setNotice(""); setCreated("");
+    try {
+      const result = await api("/v1/account/tokens", { method: "POST", body: JSON.stringify({ name: name() }) });
+      setCreated(result.token as string);
+      setName("");
+      await load();
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "トークンの発行に失敗しました");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const revoke = async () => {
+    const target = revokeTarget();
+    if (!target) return;
+    setRevokeTarget(null);
+    setError(""); setNotice("");
+    try {
+      await api(`/v1/account/tokens/${encodeURIComponent(target.id)}`, { method: "DELETE" });
+      setNotice("トークンを無効化しました");
+      await load();
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "トークンの無効化に失敗しました");
+    }
+  };
+
+  return <article class="panel">
+    <div class="panel-heading"><div><span class="eyebrow">MCP ACCESS</span><h2>MCP アクセストークン</h2></div></div>
+    <p class="form-hint">MCP クライアントから <code>{location.origin}/mcp</code> に <code>Authorization: Bearer &lt;token&gt;</code> で接続します。トークンは発行時に一度だけ表示されます。</p>
+    <Show when={created()}><div class="panel"><p><strong>新しいトークン（再表示できません）</strong></p><div class="endpoint"><code>{created()}</code><button class="icon-button" aria-label="トークンをコピー" onClick={() => void copyText(created())}>⧉</button></div></div></Show>
+    <form onSubmit={create}><div class="field-root"><label for="token-name">ラベル</label><input id="token-name" maxlength={100} placeholder="MCP" value={name()} onInput={(event) => setName(event.currentTarget.value)} /></div><div class="form-actions"><button class="primary-button" disabled={busy()}>{busy() ? "発行中…" : "トークンを発行"}</button></div></form>
+    <Show when={error()}><div class="error-message">{error()}</div></Show>
+    <Show when={notice()}><p class="form-hint">{notice()}</p></Show>
+    <Show when={!loading()} fallback={<p class="form-hint">読み込み中…</p>}>
+      <Show when={tokens().length > 0} fallback={<p class="form-hint">発行されたトークンはありません。</p>}>
+        <div class="device-list"><For each={tokens()}>{(token) => <div class="device-row"><div><strong>{token.name}</strong> <code>{token.tokenPrefix}…</code><small>発行: {new Date(token.createdAt).toLocaleString("ja-JP")} / 最終利用: {token.lastUsedAt ? new Date(token.lastUsedAt).toLocaleString("ja-JP") : "未使用"}</small></div><button class="secondary-button" onClick={() => setRevokeTarget(token)}>無効化</button></div>}</For></div>
+      </Show>
+    </Show>
+    <Dialog open={revokeTarget() !== null} onClose={() => setRevokeTarget(null)} title="トークンを無効化" description={`「${revokeTarget()?.name ?? ""}」を無効化します。このトークンを使う MCP クライアントは接続できなくなります。`}><div class="dialog-actions"><button type="button" class="secondary-button" onClick={() => setRevokeTarget(null)}>キャンセル</button><button type="button" class="danger-button" onClick={() => void revoke()}>無効化</button></div></Dialog>
+  </article>;
 }
 
 export function App() {
