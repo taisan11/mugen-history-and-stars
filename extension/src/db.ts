@@ -206,47 +206,63 @@ function nextUpdatedAt(current: number | undefined): number {
 
 // --- Visits ---
 
-export async function addVisit(
-  entry: Omit<HistoryEntry, "id" | "syncId" | "updatedAt" | "updatedBy">,
-): Promise<void> {
-  const normalizedEntry = {
-    ...entry,
-    url: filterGoogleUrl(entry.url, await getGoogleUrlFilterEnabled()),
-  };
+export async function recordBrowserVisits(
+  entries: Array<{ url: string; title: string; favicon?: string; visitedAt: number }>,
+): Promise<number> {
+  if (entries.length === 0) return 0;
+  const filterEnabled = await getGoogleUrlFilterEnabled();
+  const normalized = entries
+    .map((entry) => ({
+      ...entry,
+      title: entry.title.trim(),
+      url: filterGoogleUrl(entry.url, filterEnabled),
+    }))
+    .sort((a, b) => a.visitedAt - b.visitedAt);
   const info = await getSyncInfo();
-  const stores = info ? ["visits", "sync_outbox"] : ["visits"];
-  const tx = await database.transaction(stores, "readwrite");
+  const tx = await database.transaction(info ? ["visits", "sync_outbox"] : ["visits"], "readwrite");
   const store = tx.objectStore("visits");
+  const outbox = info ? tx.objectStore("sync_outbox") : undefined;
   const lastCursor = await requestResult<IDBCursorWithValue | null>(
     store.index("visitedAt").openCursor(null, "prev"),
   );
-  const last = lastCursor?.value as HistoryEntry | undefined;
-  const updatedAt = nextUpdatedAt(last?.updatedAt);
-  if (last && last.url === normalizedEntry.url) {
-    store.delete(last.id!);
-    if (info) {
-      putOutbox(
-        tx.objectStore("sync_outbox"),
-        "history",
-        "delete",
-        {
-          syncId: last.syncId,
-          updatedAt,
-          updatedBy: info.deviceId,
-        },
-        info,
-      );
-    }
+  let maxUpdatedAt = (lastCursor?.value as HistoryEntry | undefined)?.updatedAt ?? 0;
+  let collected = 0;
+
+  for (const entry of normalized) {
+    const existingCursor = await requestResult<IDBCursorWithValue | null>(
+      store.index("url").openCursor(IDBKeyRange.only(entry.url), "prev"),
+    );
+    const existing = existingCursor?.value as HistoryEntry | undefined;
+    if (existing && entry.visitedAt < existing.visitedAt) continue;
+    const title = entry.title || existing?.title || entry.url;
+    const favicon = entry.favicon || existing?.favicon || "";
+    if (
+      existing &&
+      entry.visitedAt === existing.visitedAt &&
+      title === existing.title &&
+      favicon === existing.favicon
+    )
+      continue;
+
+    const updatedAt = nextUpdatedAt(Math.max(maxUpdatedAt, existing?.updatedAt ?? 0));
+    maxUpdatedAt = updatedAt;
+    const record: HistoryEntry = {
+      ...(existing ?? {}),
+      ...(existing ? { id: existing.id } : {}),
+      syncId: existing?.syncId ?? uuid(),
+      url: entry.url,
+      title,
+      favicon,
+      visitedAt: entry.visitedAt,
+      updatedAt,
+      updatedBy: info?.deviceId ?? existing?.updatedBy ?? "",
+    };
+    store.put(record);
+    if (info) putOutbox(outbox!, "history", "upsert", record, info);
+    collected++;
   }
-  const record: HistoryEntry = {
-    ...normalizedEntry,
-    syncId: uuid(),
-    updatedAt: last && last.url === normalizedEntry.url ? updatedAt + 1 : updatedAt,
-    updatedBy: info?.deviceId ?? "",
-  };
-  store.add(record);
-  if (info) putOutbox(tx.objectStore("sync_outbox"), "history", "upsert", record, info);
-  return transactionDone(tx);
+  await transactionDone(tx);
+  return collected;
 }
 
 export async function addVisits(
@@ -276,53 +292,6 @@ export async function addVisits(
     if (info) putOutbox(outbox!, "history", "upsert", record, info);
   });
   return transactionDone(tx);
-}
-
-/**
- * Update the metadata of the most recent visit for a URL.
- *
- * Titles on modern sites are often assigned after navigation has completed.
- * Keeping this operation separate from addVisit prevents a late title update
- * from creating a second history entry (or changing its visitedAt timestamp).
- * The result distinguishes a missing URL from an already up-to-date record so
- * callers can safely handle the first message after a service-worker restart.
- */
-export async function updateVisitMetadata(
-  url: string,
-  changes: Partial<Pick<HistoryEntry, "title" | "favicon">>,
-): Promise<"updated" | "unchanged" | "missing"> {
-  url = filterGoogleUrl(url, await getGoogleUrlFilterEnabled());
-  const info = await getSyncInfo();
-  const stores = info ? ["visits", "sync_outbox"] : ["visits"];
-  const tx = await database.transaction(stores, "readwrite");
-  const store = tx.objectStore("visits");
-  const cursor = await requestResult<IDBCursorWithValue | null>(
-    store.index("url").openCursor(IDBKeyRange.only(url), "prev"),
-  );
-  const current = cursor?.value as HistoryEntry | undefined;
-  if (!current) {
-    await transactionDone(tx);
-    return "missing";
-  }
-
-  const titleChanged = Boolean(changes.title && changes.title !== current.title);
-  const faviconChanged = Boolean(changes.favicon && changes.favicon !== current.favicon);
-  if (!titleChanged && !faviconChanged) {
-    await transactionDone(tx);
-    return "unchanged";
-  }
-
-  const record: HistoryEntry = {
-    ...current,
-    ...(titleChanged ? { title: changes.title } : {}),
-    ...(faviconChanged ? { favicon: changes.favicon } : {}),
-    updatedAt: nextUpdatedAt(current.updatedAt),
-    updatedBy: info?.deviceId ?? current.updatedBy,
-  };
-  store.put(record);
-  if (info) putOutbox(tx.objectStore("sync_outbox"), "history", "upsert", record, info);
-  await transactionDone(tx);
-  return "updated";
 }
 
 export async function getAllVisits(): Promise<HistoryEntry[]> {

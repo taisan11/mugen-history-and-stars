@@ -14,18 +14,16 @@ export default defineConfig({
           browser === "chrome"
             ? { service_worker: "src/background.ts", type: "module" }
             : { scripts: ["src/background.ts"], type: "module" },
-        permissions: ["tabs", "storage", "bookmarks", "history"],
+        permissions: [
+          "tabs",
+          "storage",
+          "bookmarks",
+          "history",
+          "alarms",
+          ...(browser === "chrome" ? ["favicon"] : []),
+        ],
         host_permissions: ["http://*/*", "https://*/*"],
         omnibox: { keyword: "bm" },
-        content_scripts: [
-          {
-            matches: ["http://*/*", "https://*/*"],
-            js: ["src/content.ts"],
-            // Install early so title updates during an SPA's initial render
-            // are observed; later route changes are handled by history events.
-            run_at: "document_start",
-          },
-        ],
         options_page: "src/options/index.html",
         action: {
           default_title: browser === "chrome" ? "ブックマーク" : "履歴",

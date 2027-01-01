@@ -18,6 +18,10 @@ import {
   saveSyncSettings,
   type SyncResult,
 } from "../sync.ts";
+import {
+  FAVICON_HTML_FETCH_KEY,
+  getFaviconHtmlFetchEnabled,
+} from "../browser-history.ts";
 // import { extensionApi } from "../extension-api.ts";
 import "./style.css";
 
@@ -51,7 +55,7 @@ function setStorage(value: { perPage: number }): Promise<void> {
 }
 
 function isImportableUrl(url: string): boolean {
-  return /^(https?|file):/i.test(url);
+  return /^https?:/i.test(url);
 }
 
 function escapeHtml(value: string): string {
@@ -209,11 +213,13 @@ function syncMessage(result: SyncResult): string {
 }
 
 async function init() {
-  const [{ perPage }, syncSettings, googleUrlFilterEnabled] = await Promise.all([
-    getStorage(),
-    getSyncSettings(),
-    getGoogleUrlFilterEnabled(),
-  ]);
+  const [{ perPage }, syncSettings, googleUrlFilterEnabled, faviconHtmlFetchEnabled] =
+    await Promise.all([
+      getStorage(),
+      getSyncSettings(),
+      getGoogleUrlFilterEnabled(),
+      getFaviconHtmlFetchEnabled(),
+    ]);
 
   app.innerHTML = `
     <nav class="page-nav" aria-label="ページ">
@@ -233,6 +239,14 @@ async function init() {
         www.google.com の不要な URL パラメーターを除外する
       </label>
       <p>検索語や検索種別などを残し、その他のパラメーターを除外して履歴の重複を抑えます。</p>
+    </div>
+    <div class="setting favicon-setting">
+      <h2>favicon</h2>
+      <label class="toggle-setting" for="favicon-html-fetch">
+        <input type="checkbox" id="favicon-html-fetch" ${faviconHtmlFetchEnabled ? "checked" : ""} />
+        ページHTMLからfaviconを取得する
+      </label>
+      <p>favicon APIや開いているタブから取得できない場合に、ページのHTMLを取得してfaviconを探します。</p>
     </div>
     <div class="setting backup-setting">
       <h2>バックアップ</h2>
@@ -293,6 +307,15 @@ async function init() {
   document.querySelector<HTMLInputElement>("#google-url-filter")!.addEventListener("change", async (event) => {
     const enabled = (event.currentTarget as HTMLInputElement).checked;
     await browser.storage.local.set({ googleUrlFilterEnabled: enabled });
+    status.textContent = "保存しました";
+    setTimeout(() => {
+      status.textContent = "";
+    }, 1500);
+  });
+
+  document.querySelector<HTMLInputElement>("#favicon-html-fetch")!.addEventListener("change", async (event) => {
+    const enabled = (event.currentTarget as HTMLInputElement).checked;
+    await browser.storage.local.set({ [FAVICON_HTML_FETCH_KEY]: enabled });
     status.textContent = "保存しました";
     setTimeout(() => {
       status.textContent = "";

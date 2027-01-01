@@ -1,23 +1,25 @@
 /// <reference types="@taisan11/vite-plugin-webext/types" />
 
 import {
-  addVisit,
   getAllBookmarks,
   toggleBookmark as toggleBookmarkInDb,
   getBookmarkByUrl,
-  updateVisitMetadata,
   type BookmarkEntry,
 } from "./db.ts";
+import { collectBrowserHistory } from "./browser-history.ts";
 import { syncNow, type SyncResult } from "./sync.ts";
 // import { extensionApi } from "./extension-api.ts";
 
-const ALLOWED_SCHEMES = ["http://", "https://", "file://"];
+const ALLOWED_SCHEMES = ["http://", "https://"];
 const IS_FIREFOX = import.meta.env.IS_FIREFOX;
 
 const PAGE_BOOKMARK_OFF = "bookmark-off.svg";
 const PAGE_BOOKMARK_ON = "bookmark-on.svg";
 const ACTION_BOOKMARK_OFF = "bookmark-off-16.png";
 const ACTION_BOOKMARK_ON = "bookmark-on-16.png";
+
+const HISTORY_COLLECTION_ALARM = "collect-browser-history";
+const HISTORY_COLLECTION_PERIOD_MINUTES = 1;
 
 type ActionIcon = { 16: ImageData; 32: ImageData };
 const actionIconCache = new Map<boolean, Promise<ActionIcon>>();
@@ -48,6 +50,34 @@ function scheduleSyncInBackground(): void {
   void scheduleSync().catch((error: unknown) => console.error("Scheduled sync failed", error));
 }
 
+let historyCollection: Promise<void> | undefined;
+
+function collectHistoryInBackground(): Promise<void> {
+  if (historyCollection) return historyCollection;
+  historyCollection = collectBrowserHistory()
+    .then((collected) => {
+      if (collected > 0) scheduleSyncInBackground();
+    })
+    .catch((error: unknown) => console.error("Failed to collect browser history", error))
+    .finally(() => {
+      historyCollection = undefined;
+    });
+  return historyCollection;
+}
+
+function ensureHistoryCollectionAlarm(): void {
+  void browser.alarms
+    .get(HISTORY_COLLECTION_ALARM)
+    .then((alarm) => {
+      if (!alarm) {
+        browser.alarms.create(HISTORY_COLLECTION_ALARM, {
+          periodInMinutes: HISTORY_COLLECTION_PERIOD_MINUTES,
+        });
+      }
+    })
+    .catch((error: unknown) => console.error("Failed to configure history collection alarm", error));
+}
+
 type ActionTab = {
   id?: number;
   url?: string;
@@ -55,22 +85,13 @@ type ActionTab = {
   favIconUrl?: string;
 };
 
-type PageMetadataMessage = {
-  type: "PAGE_METADATA";
-  url: string;
-  title?: string;
-  favicon?: string;
-  navigation?: boolean;
-};
-
-// This is only a fast-path to distinguish a SPA route transition from the
-// initial metadata message. The database remains the source of truth, so a
-// service-worker restart does not lose title updates.
-const tabUrls = new Map<number, string>();
-const tabMetadata = new Map<number, { url: string; title: string; favicon: string }>();
 const MAX_OMNIBOX_SUGGESTIONS = 6;
 let omniboxRequestId = 0;
 let omniboxCache: { items: BookmarkEntry[]; expiresAt: number } | undefined;
+
+function isAllowedUrl(url: string): boolean {
+  return ALLOWED_SCHEMES.some((scheme) => url.toLowerCase().startsWith(scheme));
+}
 
 async function loadActionIcon(path: string): Promise<ImageData> {
   const response = await fetch(browser.runtime.getURL(path));
@@ -124,23 +145,11 @@ async function updatePageAction(tabId: number, url: string) {
 
 async function updatePageActionForTab(tab: ActionTab) {
   if (tab.id === undefined) return;
-  if (!tab.url || !ALLOWED_SCHEMES.some((s) => tab.url!.startsWith(s))) {
+  if (!tab.url || !isAllowedUrl(tab.url)) {
     await hidePageAction(tab.id);
     return;
   }
   await updatePageAction(tab.id, tab.url);
-}
-
-function isPageMetadataMessage(value: unknown): value is PageMetadataMessage {
-  if (typeof value !== "object" || value === null) return false;
-  const message = value as Partial<PageMetadataMessage>;
-  return (
-    message.type === "PAGE_METADATA" &&
-    typeof message.url === "string" &&
-    typeof message.title === "string" &&
-    typeof message.favicon === "string" &&
-    (message.navigation === undefined || typeof message.navigation === "boolean")
-  );
 }
 
 function escapeOmnibox(value: string): string {
@@ -214,14 +223,14 @@ async function openOmniboxResult(
   disposition: browser.omnibox.OnInputEnteredDisposition,
 ): Promise<void> {
   let url = text.trim();
-  if (!ALLOWED_SCHEMES.some((scheme) => url.toLowerCase().startsWith(scheme))) {
+  if (!isAllowedUrl(url)) {
     const bookmark = (await getOmniboxBookmarks()).find((item) =>
       bookmarkMatches(item, url.toLowerCase()),
     );
     if (!bookmark) return;
     url = bookmark.url;
   }
-  if (!ALLOWED_SCHEMES.some((scheme) => url.toLowerCase().startsWith(scheme))) return;
+  if (!isAllowedUrl(url)) return;
   if (disposition === "currentTab") {
     const [activeTab] = await browser.tabs.query({ active: true, currentWindow: true });
     if (activeTab?.id !== undefined) await browser.tabs.update(activeTab.id, { url });
@@ -230,120 +239,20 @@ async function openOmniboxResult(
   await browser.tabs.create({ url, active: disposition === "newForegroundTab" });
 }
 
-async function saveVisitFromTab(tabId: number, tab: ActionTab): Promise<void> {
-  if (!tab.url || !ALLOWED_SCHEMES.some((scheme) => tab.url!.startsWith(scheme))) return;
-  const title = tab.title?.trim() ?? "";
-  const favicon = tab.favIconUrl ?? "";
-  // A content-script navigation message can arrive before tabs.onUpdated
-  // reports completion. Treat completion as metadata for that same navigation,
-  // while a new loading cycle (including a reload) is recorded separately.
-  if (tabUrls.get(tabId) === tab.url) {
-    await updateVisitMetadata(tab.url, { title, favicon });
-    tabMetadata.set(tabId, { url: tab.url, title, favicon });
-    return;
-  }
-  await addVisit({
-    url: tab.url,
-    title,
-    favicon,
-    visitedAt: Date.now(),
-  });
-  tabUrls.set(tabId, tab.url);
-  tabMetadata.set(tabId, {
-    url: tab.url,
-    title,
-    favicon,
-  });
-}
-
-async function handlePageMetadata(
-  message: PageMetadataMessage,
-  sender: browser.runtime.MessageSender,
-) {
-  const tabId = sender.tab?.id;
-  if (tabId === undefined || !ALLOWED_SCHEMES.some((scheme) => message.url.startsWith(scheme)))
-    return;
-
-  const title = message.title?.trim() ?? "";
-  const favicon = message.favicon?.trim() ?? "";
-  const previousUrl = tabUrls.get(tabId);
-  if (message.navigation === true && previousUrl !== message.url) {
-    await addVisit({ url: message.url, title, favicon, visitedAt: Date.now() });
-    tabUrls.set(tabId, message.url);
-    tabMetadata.set(tabId, { url: message.url, title, favicon });
-    scheduleSyncInBackground();
-    return;
-  }
-
-  // Initial content-script metadata arrives after tabs.onUpdated. If the
-  // worker restarted, updateVisitMetadata can still find the existing visit;
-  // only create a new visit when no record exists yet.
-  const metadataResult = await updateVisitMetadata(message.url, { title, favicon });
-  if (metadataResult === "missing") {
-    await addVisit({ url: message.url, title, favicon, visitedAt: Date.now() });
-    tabUrls.set(tabId, message.url);
-    scheduleSyncInBackground();
-  } else if (metadataResult === "updated") {
-    scheduleSyncInBackground();
-  }
-  tabMetadata.set(tabId, { url: message.url, title, favicon });
-}
-
-browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  void (async () => {
-    if (changeInfo.status === "loading") {
-      tabUrls.delete(tabId);
-      tabMetadata.delete(tabId);
-    }
-
-    if (!tab.url || !ALLOWED_SCHEMES.some((s) => tab.url!.startsWith(s))) {
-      await hidePageAction(tabId);
-      return;
-    }
-
-    if (changeInfo.status === "complete") {
-      await saveVisitFromTab(tabId, tab);
-      scheduleSyncInBackground();
-    } else if (changeInfo.title !== undefined) {
-      const metadataResult = await updateVisitMetadata(tab.url, { title: changeInfo.title });
-      const metadata = tabMetadata.get(tabId);
-      tabMetadata.set(tabId, {
-        url: tab.url,
-        title: changeInfo.title.trim(),
-        favicon: metadata?.url === tab.url ? metadata.favicon : (tab.favIconUrl ?? ""),
-      });
-      if (metadataResult === "updated") scheduleSyncInBackground();
-    }
-
-    if (tab.url && (changeInfo.url || changeInfo.status === "complete")) {
-      await updatePageAction(tabId, tab.url);
-    }
-  })().catch((error: unknown) => console.error("Failed to record browsing history", error));
-});
-
-browser.tabs.onRemoved.addListener((tabId) => {
-  tabUrls.delete(tabId);
-  tabMetadata.delete(tabId);
-});
-
-browser.tabs.onActivated.addListener(async (activeInfo) => {
-  const tab = await browser.tabs.get(activeInfo.tabId);
-  await updatePageActionForTab(tab);
-});
-
 async function openHistory() {
   await browser.tabs.create({ url: browser.runtime.getURL("history/index.html") });
 }
 
 async function toggleBookmark(tab: ActionTab) {
-  if (tab.id === undefined || !tab.url || !ALLOWED_SCHEMES.some((s) => tab.url!.startsWith(s)))
-    return;
+  if (tab.id === undefined || !tab.url || !isAllowedUrl(tab.url)) return;
   const url = tab.url;
-  const metadata = tabMetadata.get(tab.id);
-  const title = metadata?.url === url && metadata.title ? metadata.title : (tab.title ?? "");
-  const favicon =
-    metadata?.url === url && metadata.favicon ? metadata.favicon : (tab.favIconUrl ?? "");
-  const bookmarked = await toggleBookmarkInDb({ url, name: title || url, favicon, folder: "" });
+  const title = tab.title?.trim() ?? "";
+  const bookmarked = await toggleBookmarkInDb({
+    url,
+    name: title || url,
+    favicon: tab.favIconUrl ?? "",
+    folder: "",
+  });
   omniboxCache = undefined;
   await setBookmarkActionIcon(tab.id, bookmarked);
   scheduleSyncInBackground();
@@ -371,31 +280,23 @@ browser.omnibox.onInputEntered.addListener((text, disposition) => {
   );
 });
 
-browser.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if (isPageMetadataMessage(msg)) {
-    void handlePageMetadata(msg, sender).then(
-      () => sendResponse({ ok: true }),
-      (error: unknown) => {
-        console.error("Failed to save page metadata", error);
-        sendResponse({ ok: false });
-      },
-    );
-    return true;
-  }
-  if (msg.type === "TOGGLE_BOOKMARK" && sender.tab?.url && sender.tab?.id) {
-    const url = msg.url ?? sender.tab.url;
-    const metadata = tabMetadata.get(sender.tab.id);
-    (async () => {
+browser.runtime.onMessage.addListener((msg, sender) => {
+  if (msg.type === "TOGGLE_BOOKMARK" && sender.tab?.url && sender.tab.id !== undefined) {
+    const url = typeof msg.url === "string" ? msg.url : sender.tab.url;
+    if (!isAllowedUrl(url)) return;
+    const title = typeof msg.title === "string" ? msg.title : (sender.tab.title ?? "");
+    const favicon = typeof msg.favicon === "string" ? msg.favicon : (sender.tab.favIconUrl ?? "");
+    void (async () => {
       const bookmarked = await toggleBookmarkInDb({
         url,
-        name: msg.title ?? ((metadata?.url === url ? metadata?.title : "") || url),
-        favicon: msg.favicon ?? (metadata?.url === url ? metadata?.favicon : ""),
+        name: title || url,
+        favicon,
         folder: "",
       });
       omniboxCache = undefined;
       await setBookmarkActionIcon(sender.tab!.id!, bookmarked);
       scheduleSyncInBackground();
-    })();
+    })().catch((error: unknown) => console.error("Failed to toggle bookmark", error));
     return true;
   }
   if (msg.type === "GET_BOOKMARK_STATUS") {
@@ -407,13 +308,42 @@ browser.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "SYNC_NOW") return scheduleSync();
 });
 
+browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  void (async () => {
+    if (!tab.url || !isAllowedUrl(tab.url)) {
+      await hidePageAction(tabId);
+      return;
+    }
+    if (changeInfo.url || changeInfo.status === "complete") {
+      await updatePageAction(tabId, tab.url);
+    }
+  })().catch((error: unknown) => console.error("Failed to update page action", error));
+});
+
+browser.tabs.onActivated.addListener(async (activeInfo) => {
+  const tab = await browser.tabs.get(activeInfo.tabId);
+  await updatePageActionForTab(tab);
+});
+
+browser.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === HISTORY_COLLECTION_ALARM) void collectHistoryInBackground();
+});
+
 async function initializeActions() {
   const tabs = await browser.tabs.query({});
   await Promise.all(tabs.map(updatePageActionForTab));
 }
 
+ensureHistoryCollectionAlarm();
 void initializeActions();
 
 browser.runtime.onInstalled.addListener(() => {
   console.log("Mugen History and Stars installed");
+  ensureHistoryCollectionAlarm();
+  void collectHistoryInBackground();
+});
+
+browser.runtime.onStartup.addListener(() => {
+  ensureHistoryCollectionAlarm();
+  void collectHistoryInBackground();
 });
